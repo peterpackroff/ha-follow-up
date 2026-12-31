@@ -140,6 +140,45 @@ class AnalyzerTests(unittest.TestCase):
         )
         self.assertFalse(plan["checkpoints"][0]["enabled"])
 
+    def test_unlock_open_and_disarm_are_never_enabled_automatically(self):
+        for action in [
+            {"action": "lock.unlock", "target": {"entity_id": "lock.front_door"}},
+            {"action": "cover.open_cover", "target": {"entity_id": "cover.gate"}},
+            {
+                "device_id": "abc",
+                "domain": "lock",
+                "type": "unlock",
+                "entity_id": "lock.front_door",
+            },
+            {
+                "action": "alarm_control_panel.alarm_disarm",
+                "target": {"entity_id": "alarm_control_panel.home"},
+            },
+        ]:
+            step = suggest({"actions": [action]}, DEFAULTS)["checkpoints"][0]
+            self.assertFalse(step["enabled"], action)
+            self.assertIn("owner_must_enable", step["warnings"])
+        # One sensitive target is enough to leave the whole follow-up to the owner.
+        step = suggest(
+            {
+                "actions": [
+                    {"action": "light.turn_on", "target": {"entity_id": "light.hall"}},
+                    {"action": "lock.unlock", "target": {"entity_id": "lock.front_door"}},
+                    {"action": "light.turn_off", "target": {"entity_id": "light.porch"}},
+                ]
+            },
+            DEFAULTS,
+        )["checkpoints"][0]
+        self.assertFalse(step["enabled"])
+        self.assertEqual(len(step["checks"]), 3)
+        for action in [
+            {"action": "lock.lock", "target": {"entity_id": "lock.front_door"}},
+            {"action": "cover.close_cover", "target": {"entity_id": "cover.gate"}},
+        ]:
+            step = suggest({"actions": [action]}, DEFAULTS)["checkpoints"][0]
+            self.assertTrue(step["enabled"], action)
+            self.assertEqual(step["warnings"], [])
+
     def test_duration_and_invalid_settings(self):
         self.assertEqual(seconds("02:00:00"), 7200)
         self.assertEqual(seconds({"minutes": 2}), 120)
@@ -270,14 +309,27 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                     "actions": [
                         {"action": "switch.turn_off", "target": {"entity_id": "switch.test_light"}}
                     ],
-                }
+                },
+                {
+                    "id": "follow_up_test_conditional",
+                    "alias": "Test light only when on",
+                    "triggers": [{"trigger": "event", "event_type": "follow_up_test_conditional"}],
+                    "conditions": [
+                        {"condition": "state", "entity_id": "switch.test_light", "state": "on"}
+                    ],
+                    "actions": [
+                        {"action": "switch.turn_off", "target": {"entity_id": "switch.test_light"}}
+                    ],
+                },
             ],
         }
         self.assertIsNotNone(await bootstrap.async_from_config_dict(config, self.hass))
         self.hass.services.async_register("switch", "turn_off", recovery)
         await self.hass.async_start()
         await self.hass.async_block_till_done()
-        self.entity_id = next(e.entity_id for e in self.hass.data["automation"].entities)
+        entities = {e.unique_id: e.entity_id for e in self.hass.data["automation"].entities}
+        self.entity_id = entities["follow_up_test"]
+        self.conditional_id = entities["follow_up_test_conditional"]
         self.manager = FollowUpManager(
             self.hass,
             SimpleNamespace(
@@ -314,6 +366,211 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.run_state()["next_check"] = 0
         await self.manager.tick()
         await self.hass.async_block_till_done()
+
+    async def tick_after(self, seconds, manager=None):
+        """Tick as if this many seconds had passed (a wait, or HA being down)."""
+        real = time.time
+        with patch(
+            "custom_components.follow_up.runtime.time.time", side_effect=lambda: real() + seconds
+        ):
+            await (manager or self.manager).tick()
+            await self.hass.async_block_till_done()
+
+    async def test_reached_result_is_final_when_conditions_stop_applying(self):
+        # "Turn off if the light is on": the automation's own success makes its
+        # condition false. The run must end there, not wait for the condition.
+        self.plan["checkpoints"][0]["guards"] = [
+            {"condition": "state", "entity_id": "switch.test_light", "state": "on"}
+        ]
+        await self.manager.save_plan(self.entity_id, self.plan)
+        await self.manager.arm(self.entity_id)
+        self.hass.states.async_set("switch.test_light", "off")
+        await self.manager.tick()
+        await self.tick_after(2)
+        self.assertEqual(self.run_state()["status"], "succeeded", self.run_state())
+        # Hours later somebody switches the light on again.
+        self.hass.states.async_set("switch.test_light", "on")
+        await self.tick_after(6 * 3600)
+        self.assertFalse(self.calls)
+
+    async def test_result_seen_during_wait_is_not_undone_by_manual_change(self):
+        self.plan["interval"] = 60
+        await self.manager.save_plan(self.entity_id, self.plan)
+        await self.manager.arm(self.entity_id)
+        self.assertGreater(self.run_state()["next_check"], time.time() + 30)
+        self.hass.states.async_set("switch.test_light", "off")
+        await self.manager.tick()
+        # Device response time (1 s here) passed, still before the scheduled check.
+        await self.tick_after(2)
+        self.assertEqual(self.run_state()["status"], "succeeded", self.run_state())
+        self.assertEqual(self.run_state()["reason"], "expected_state")
+        # Somebody changes it back by hand; the action must not be repeated.
+        self.hass.states.async_set("switch.test_light", "on")
+        await self.tick_after(600)
+        self.assertFalse(self.calls)
+
+    async def test_brief_result_is_not_success_before_device_response_time(self):
+        self.plan["interval"] = 60
+        await self.manager.save_plan(self.entity_id, self.plan)
+        await self.manager.arm(self.entity_id)
+        self.hass.states.async_set("switch.test_light", "off")
+        await self.manager.tick()
+        # An optimistic state that reverts at once is not a confirmed result.
+        self.hass.states.async_set("switch.test_light", "on")
+        await self.tick_after(2)
+        self.assertEqual(self.run_state()["status"], "waiting")
+        self.assertFalse(self.calls)
+        await self.tick_after(61)
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_result_already_present_before_action_is_due_is_not_success(self):
+        # Light on -> wait for the PIR -> light off: "off" before the automation
+        # has switched the light on says nothing about the final step.
+        self.hass.states.async_set("switch.test_light", "off")
+        self.hass.states.async_set("binary_sensor.test_pir", "on")
+        await self.manager.arm(self.entity_id)
+        await self.manager.tick()
+        await self.tick_after(60)
+        self.assertEqual(self.run_state()["status"], "waiting")
+        self.hass.states.async_set("switch.test_light", "on")
+        self.hass.states.async_set("binary_sensor.test_pir", "off")
+        await self.tick_after(120)
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_unchanged_result_counts_once_action_is_due(self):
+        # Already as wanted when the automation ran (e.g. unlocking an unlocked
+        # door): confirmed at once, so a later manual change is left alone.
+        self.hass.states.async_set("switch.test_light", "off")
+        await self.manager.arm(self.entity_id)
+        await self.manager.tick()
+        await self.tick_after(2)
+        self.assertEqual(self.run_state()["status"], "succeeded", self.run_state())
+        self.hass.states.async_set("switch.test_light", "on")
+        await self.tick_after(600)
+        self.assertFalse(self.calls)
+
+    async def test_run_still_waiting_for_conditions_expires_without_acting(self):
+        self.hass.states.async_set("binary_sensor.test_pir", "on")
+        await self.manager.arm(self.entity_id)
+        await self.manager.tick()
+        await self.tick_after(23 * 3600)
+        self.assertEqual(self.run_state()["status"], "waiting")
+        # The conditions apply again, but only after the run has become too old.
+        self.hass.states.async_set("binary_sensor.test_pir", "off")
+        await self.tick_after(25 * 3600)
+        await self.tick_after(25 * 3600 + 10)
+        self.assertFalse(self.calls)
+        self.assertEqual(self.run_state()["status"], "cancelled")
+        self.assertEqual(self.run_state()["reason"], "expired")
+        self.assertFalse(self.manager.data["incidents"])
+
+    async def test_old_run_is_discarded_at_startup_after_long_downtime(self):
+        await self.manager.arm(self.entity_id)
+        await self.manager.tick()
+        await self.manager.store.async_save(self.manager.data)
+        restored = FollowUpManager(self.hass, self.manager.entry)
+        await restored.start()
+        try:
+            run = next(iter(restored.data["runs"].values()))
+            self.assertEqual(run["status"], "waiting")
+            # Home Assistant comes back three days later; the result is still missing.
+            await self.tick_after(3 * 86400, restored)
+            await self.tick_after(3 * 86400 + 10, restored)
+            self.assertFalse(self.calls)
+            self.assertEqual(run["status"], "failed", run)
+            self.assertEqual(run["reason"], "expired")
+            self.assertEqual(restored.data["incidents"][-1]["reason"], "expired")
+        finally:
+            await restored.close()
+
+    async def test_short_restart_keeps_pending_run_within_its_window(self):
+        self.plan["interval"] = 60
+        await self.manager.save_plan(self.entity_id, self.plan)
+        await self.manager.arm(self.entity_id)
+        await self.manager.tick()
+        await self.manager.store.async_save(self.manager.data)
+        restored = FollowUpManager(self.hass, self.manager.entry)
+        await restored.start()
+        try:
+            await self.tick_after(70, restored)
+            self.assertEqual(len(self.calls), 1)
+        finally:
+            await restored.close()
+
+    async def test_sent_recovery_is_still_verified_after_deadline(self):
+        await self.arm_due()
+        await self.manager.tick()
+        self.assertEqual(self.run_state()["status"], "verifying")
+        await self.tick_after(3 * 86400)
+        self.assertEqual(self.run_state()["status"], "succeeded")
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_own_action_making_condition_false_does_not_unregister_run(self):
+        plan = self.manager.proposal(self.conditional_id)
+        plan["enabled"] = True
+        plan["notify"] = False
+        plan["watch_triggers"] = True
+        await self.manager.save_plan(self.conditional_id, plan)
+        await self.manager.start()
+        self.hass.bus.async_fire("follow_up_test_conditional")
+        await self.hass.async_block_till_done()
+        # The automation ran, so its "light is on" condition is no longer true
+        # when the independent trigger listener evaluates it.
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.hass.states.get("switch.test_light").state, "off")
+        run = self.manager.data["runs"][f"{self.conditional_id}/step-1"]
+        self.assertNotEqual(run["status"], "cancelled", run)
+        self.assertIn("trigger", run["variables"])
+        # Its result was missing before the actions ran and is there now: confirmed,
+        # although the automation's condition can no longer become true.
+        await self.manager.tick()
+        await self.tick_after(2)
+        self.assertEqual(run["status"], "succeeded", run)
+
+    async def test_real_start_after_independent_trigger_keeps_pre_action_result(self):
+        self.hass.states.async_set("switch.test_light", "off")
+        await self.manager.arm(self.entity_id, {"trigger": {"id": "0"}}, observed=True)
+        generation = self.run_state()["id"]
+        self.assertFalse(self.run_state()["missing"])
+        # The automation's own start event carries what was captured before its actions.
+        await self.manager.arm(self.entity_id, {}, before={}, missing={"step-1": True})
+        self.assertEqual(self.run_state()["id"], generation)
+        self.assertTrue(self.run_state()["missing"])
+        self.assertEqual(self.run_state()["variables"], {"trigger": {"id": "0"}})
+
+    async def test_new_trigger_with_false_conditions_still_cancels_old_run(self):
+        plan = self.manager.proposal(self.conditional_id)
+        plan["enabled"] = True
+        plan["notify"] = False
+        plan["watch_triggers"] = True
+        await self.manager.save_plan(self.conditional_id, plan)
+        await self.manager.arm(self.conditional_id)
+        await asyncio.sleep(0.6)
+        # A later trigger while the light is off: the automation itself does not start.
+        self.hass.states.async_set("switch.test_light", "off")
+        self.hass.bus.async_fire("follow_up_test_conditional")
+        await self.hass.async_block_till_done()
+        self.assertFalse(self.calls)
+        run = self.manager.data["runs"][f"{self.conditional_id}/step-1"]
+        self.assertEqual(run["status"], "cancelled")
+        self.assertEqual(run["reason"], "trigger_conditions_false")
+
+    async def test_owner_enabled_unlock_follow_up_can_still_roll_back(self):
+        entity = self.manager.entity(self.entity_id)
+        original = deepcopy(entity.raw_config)
+        entity.raw_config["actions"] = [
+            {"action": "lock.unlock", "target": {"entity_id": "lock.test_door"}}
+        ]
+        try:
+            plan = self.manager.proposal(self.entity_id)
+            self.assertFalse(plan["checkpoints"][0]["enabled"])
+            plan["enabled"] = True
+            plan["checkpoints"][0]["enabled"] = True
+            plan["on_failure"] = "restore"
+            saved = await self.manager.validate_plan(self.entity_id, plan)
+            self.assertTrue(saved["checkpoints"][0]["enabled"])
+        finally:
+            entity.raw_config = original
 
     async def test_recovers_once_then_verifies(self):
         await self.arm_due()

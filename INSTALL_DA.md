@@ -74,6 +74,9 @@ og vælger automationen dér. Overvågningsmotoren er uafhængig af menutilføje
    Follow Up aktiveres ikke automatisk for alle dine automationer.
 2. Gennemgå det genererede forslag: korrekt enhed, forventet resultat,
    PIR-betingelse, afkøling og tidligste forventede afslutning.
+   Forslag, der låser op, åbner eller frakobler, aktiveres aldrig automatisk:
+   afkryds selv **Aktivér denne opfølgning**, hvis du ønsker dem.
+   Opfølgninger, der allerede er gemt, ændres ikke.
 3. Brug **Kontrollér betingelser nu (ingen handlinger)**. Knappen sender ingen
    genforsøg til enhederne og viser, om vilkårene gælder lige nu.
 4. Sæt fx interval til 10 sekunder og antal genforsøg til 2 under testen.
@@ -82,7 +85,10 @@ og vælger automationen dér. Overvågningsmotoren er uafhængig af menutilføje
    lyset må aldrig blive håndhævet slukket, mens den angivne PIR-betingelse er falsk.
 6. Prøv en fejlsituation på en testautomation. Den afsluttende handling gentages
    kun, når resultatet mangler og betingelserne stadig gælder. Allerede korrekt
-   tilstand giver ingen ekstra handling.
+   tilstand giver ingen ekstra handling. Resultatet tæller, så snart enheden har
+   meldt det i svartiden (standard 5 sekunder), også før den første planlagte
+   kontrol. Ændrer nogen det bagefter, fx låser en dør, som automationen låste
+   op, er det ikke en fejl, og handlingen gentages ikke.
 7. Trigger igen, mens der ventes: den gamle kontrolrunde skal blive erstattet.
    Kontrollér også genstart af HA, deaktivering af automationen og fejlhistorikken.
 8. Sæt interval og antal tilbage til de ønskede værdier. Standard er hvert
@@ -91,6 +97,12 @@ og vælger automationen dér. Overvågningsmotoren er uafhængig af menutilføje
    efter den valgte svartid.
 
 Ventende betingelser og den oprindelige forsinkelse bruger ikke genforsøg.
+Hver kørsel har en frist. Når handlingen har været forventet, stopper genforsøgene,
+når genforsøgsvinduet er gået: (antal forsøg + 1) × (interval + svartid), med
+standarderne lidt over to timer. Kørslen meldes da som fejlet med årsagen «Udløbet».
+En kørsel, der stadig venter på sine betingelser 24 timer efter det tidligst
+forventede tidspunkt, kasseres uden rapport. Har HA været nede i længere tid,
+lukkes gamle kørsler derfor i stedet for at udføre handlingen.
 Fysiske kontakter kan ikke altid genkendes som manuelle ændringer; afkrydsningen
 om manuelt stop bruger den brugerkontekst, som HA medsender.
 

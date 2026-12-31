@@ -23,10 +23,12 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from . import rollback
-from .analyzer import as_list, fingerprint, suggest
-from .const import DEFAULTS, DOMAIN, TERMINAL
+from .analyzer import OWNER_MUST_ENABLE, as_list, fingerprint, suggest
+from .const import DEFAULTS, DOMAIN, MAX_WAIT, TERMINAL
 
 LOGGER = logging.getLogger(__name__)
+# The independent trigger and the real automation report the same event this close together.
+SAME_TRIGGER_SECONDS = 0.5
 
 
 def _jsonable(value):
@@ -268,7 +270,9 @@ class FollowUpManager:
 
                     async def observed(variables, context=None, *, target=entity_id, check=top):
                         if self.hass.states.is_state(target, "on"):
-                            if check(variables):
+                            # An automation which has just started may already have made
+                            # its own conditions false; that is not a rejected trigger.
+                            if check(variables) or self.just_started(target):
                                 await self.arm(target, variables, context, observed=True)
                             else:
                                 await self.cancel(target, "trigger_conditions_false")
@@ -308,7 +312,8 @@ class FollowUpManager:
             if not checkpoint.get("enabled"):
                 continue
             original = next((c for c in proposed if c["source"] == checkpoint.get("source")), None)
-            if not original or original.get("warnings"):
+            # Needing the owner's consent does not make a path irreversible.
+            if not original or set(original.get("warnings", [])) - {OWNER_MUST_ENABLE}:
                 raise ValueError("rollback_unavailable")
             result[checkpoint["id"]] = rollback.targets(original["rollback_actions"], resolve)
         return result
@@ -319,22 +324,53 @@ class FollowUpManager:
             for key, targets in self.rollback_targets.get(entity_id, {}).items()
         }
 
+    def result_missing(self, entity_id, variables=None):
+        """Checkpoints whose expected result is absent right now."""
+        try:
+            return {
+                checkpoint_id: not checks(variables or {})
+                for (target, checkpoint_id), (_, checks, _) in self.compiled.items()
+                if target == entity_id
+            }
+        except Exception:  # Unknown is safe: the scheduled check still decides.
+            return {}
+
+    def just_started(self, entity_id):
+        """The original automation started its actions for this very trigger."""
+        previous = self.last_arm.get(entity_id)
+        return bool(
+            previous and not previous[1] and time.monotonic() - previous[0] < SAME_TRIGGER_SECONDS
+        )
+
     @callback
     def _automation_started(self, event):
         entity_id = event.data.get("entity_id")
         if entity_id in self.data["plans"]:
             # Synchronous bus callback: capture before the action script executes.
             before = self.capture_before(entity_id)
+            missing = self.result_missing(entity_id)
             self.hass.async_create_task(
-                self.arm(entity_id, {}, event.context, observed=False, before=before)
+                self.arm(
+                    entity_id, {}, event.context, observed=False, before=before, missing=missing
+                )
             )
 
     async def arm(
-        self, entity_id, variables=None, context=None, *, observed=False, started=None, before=None
+        self,
+        entity_id,
+        variables=None,
+        context=None,
+        *,
+        observed=False,
+        started=None,
+        before=None,
+        missing=None,
     ):
         if before is None:
             # Catch-up runs cannot reconstruct states from before an outage.
             before = self.capture_before(entity_id) if started is None else {}
+        if missing is None:
+            missing = self.result_missing(entity_id, variables) if started is None else {}
         async with self.arm_locks.setdefault(entity_id, asyncio.Lock()):
             plan = self.data["plans"].get(entity_id)
             if (
@@ -347,7 +383,11 @@ class FollowUpManager:
             # The independent trigger and the real automation describe the same event.
             # Keep the independent trigger's variables, but always reset on a new trigger.
             previous = self.last_arm.get(entity_id)
-            if previous and previous[1] != observed and time.monotonic() - previous[0] < 0.5:
+            if (
+                previous
+                and previous[1] != observed
+                and time.monotonic() - previous[0] < SAME_TRIGGER_SECONDS
+            ):
                 if observed:
                     for run in self.data["runs"].values():
                         if run["entity_id"] == entity_id and run["status"] not in TERMINAL:
@@ -356,6 +396,10 @@ class FollowUpManager:
                     for run in self.data["runs"].values():
                         if run["entity_id"] == entity_id and run["status"] not in TERMINAL:
                             run["before"] = before.get(run["checkpoint_id"], [])
+                            # Captured before the actions ran, like the snapshot.
+                            run["missing"] = run.get("missing", False) or missing.get(
+                                run["checkpoint_id"], False
+                            )
                 self.last_arm.pop(entity_id, None)
                 self.changed()
                 return
@@ -374,6 +418,11 @@ class FollowUpManager:
                     "status": "waiting",
                     "started": now,
                     "ready_since": None,
+                    # Set once the original action is expected; starts the retry window.
+                    "due": None,
+                    # The result has been seen absent, so its appearance is a real change.
+                    "missing": missing.get(checkpoint["id"], False),
+                    "result_since": None,
                     "next_check": now + checkpoint.get("delay", 0) + plan["interval"],
                     "attempts": 0,
                     "variables": _jsonable(variables or {}),
@@ -475,25 +524,57 @@ class FollowUpManager:
         guards, checks, actions = compiled
         checkpoint = next(c for c in plan["checkpoints"] if c["id"] == run["checkpoint_id"])
         restoring = run.get("restoring", False)
-        if not restoring and not guards(run["variables"]):
-            run["ready_since"] = None
-            run["status"] = "waiting"
-            return
-        if run["ready_since"] is None:
-            run["ready_since"] = now
-            run["next_check"] = max(run["next_check"], now + checkpoint.get("guard_delay", 0))
-        if now < run["next_check"]:
-            return
         confirmed = (
             rollback.matches(self.hass, run.get("before", []))
             if restoring
             else checks(run["variables"])
         )
+        # Every run has a deadline: a stale one (long wait, HA downtime) is closed
+        # instead of acting. A recovery already sent still gets its verification.
+        if run["status"] != "verifying" and now >= self._deadline(run, plan, checkpoint):
+            if run.get("due") is None:
+                # Its conditions never applied, so nothing was expected: no incident.
+                run["status"], run["reason"], run["finished"] = "cancelled", "expired", now
+            elif confirmed:
+                await self._confirm(run, now, restoring)
+            else:
+                await self.finish(run, "failed", "expired")
+            return
+        ready = restoring or guards(run["variables"])
+        if not ready:
+            run["ready_since"] = None
+            run["status"] = "waiting"
+        elif run["ready_since"] is None:
+            run["ready_since"] = now
+            run["next_check"] = max(run["next_check"], now + checkpoint.get("guard_delay", 0))
+        expected = run["started"] + checkpoint.get("delay", 0)
+        if (
+            run.get("due") is None
+            and ready
+            and now >= max(expected, run["ready_since"] + checkpoint.get("guard_delay", 0))
+        ):
+            run["due"] = now
+        if not restoring:
+            # Result first: guards only decide whether a recovery may be sent. Once
+            # the result has been reached it stays a success, even if somebody
+            # changes it back or the conditions stop applying. A result which was
+            # there all along only counts from the moment the action is due.
+            if not confirmed:
+                run["missing"] = True
+                run["result_since"] = None
+            elif run["status"] == "waiting" and (
+                run.get("due") is not None or (run.get("missing") and now >= expected)
+            ):
+                if run.get("result_since") is None:
+                    run["result_since"] = now
+                # Same patience as after a recovery: ignore a state that flips back.
+                if now - run["result_since"] >= plan["settle_seconds"]:
+                    await self._confirm(run, now, restoring)
+                    return
+        if not ready or now < run["next_check"]:
+            return
         if confirmed:
-            run.setdefault("history", []).append(
-                {"time": now, "result": "expected_state", "attempt": run["attempts"]}
-            )
-            await self.finish(run, "succeeded", "rolled_back" if restoring else "expected_state")
+            await self._confirm(run, now, restoring)
             return
         if run["status"] == "verifying":
             if run["attempts"] >= plan["attempts"]:
@@ -572,6 +653,19 @@ class FollowUpManager:
         if self._current(key, run):
             run["next_check"] = max(run["next_check"], time.time() + plan["settle_seconds"])
             self.changed()
+
+    @staticmethod
+    def _deadline(run, plan, checkpoint):
+        if run.get("due") is None:
+            return run["started"] + checkpoint.get("delay", 0) + MAX_WAIT
+        # All attempts with their verification, plus one spare round for timer drift.
+        return run["due"] + (plan["attempts"] + 1) * (plan["interval"] + plan["settle_seconds"])
+
+    async def _confirm(self, run, now, restoring):
+        run.setdefault("history", []).append(
+            {"time": now, "result": "expected_state", "attempt": run["attempts"]}
+        )
+        await self.finish(run, "succeeded", "rolled_back" if restoring else "expected_state")
 
     async def finish(self, run, status, reason):
         run["status"], run["reason"], run["finished"] = status, reason, time.time()
