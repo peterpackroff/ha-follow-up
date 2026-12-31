@@ -1,6 +1,6 @@
 # Follow Up
 
-**Version 0.1.4 — local test release.**
+**Version 2.0 — local test release.**
 
 The main screen now shows readable device outcomes and two choices:
 **Complete the action** (default) or **Bring back state — roll back**.

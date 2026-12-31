@@ -1,6 +1,6 @@
-import { messages } from "./messages.js?v=0.1.4";
-import { installAutomationMenus } from "./menu.js?v=0.1.4";
-import { describePlan } from "./summary.js?v=0.1.4";
+import { messages } from "./messages.js?v=2.0";
+import { installAutomationMenus } from "./menu.js?v=2.0";
+import { describePlan } from "./summary.js?v=2.0";
 
 const navigate = (url) => {
   history.pushState(null, "", url);
