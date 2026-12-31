@@ -1,6 +1,6 @@
-import { messages } from "./messages.js?v=0.1.3";
-import { installAutomationMenus } from "./menu.js?v=0.1.3";
-import { describePlan } from "./summary.js?v=0.1.3";
+import { messages } from "./messages.js?v=0.1.4";
+import { installAutomationMenus } from "./menu.js?v=0.1.4";
+import { describePlan } from "./summary.js?v=0.1.4";
 
 const navigate = (url) => {
   history.pushState(null, "", url);
@@ -11,6 +11,14 @@ const node = (tag, text, props = {}) => {
   if (text !== undefined) element.textContent = text;
   Object.assign(element, props);
   return element;
+};
+// After a failed load, wait before asking again: hass is set at every state change.
+const RETRY_MS = 30000;
+// crypto.randomUUID() only exists on https and localhost; many installations use plain http.
+const newId = (taken) => {
+  let id;
+  do { id = `step-${Date.now().toString(36)}-${Math.floor(Math.random() * 36 ** 6).toString(36)}`; } while (taken.has(id));
+  return id;
 };
 
 class FollowUpPanel extends HTMLElement {
@@ -31,7 +39,7 @@ class FollowUpPanel extends HTMLElement {
     this._hass = value;
     this.lang = value.language?.startsWith("da") ? "da" : "en";
     this.shadowRoot.querySelectorAll("ha-form,ha-selector,ha-automation-action,ha-automation-condition").forEach((el) => { el.hass = value; });
-    if (!this.data && !this.loading && this.isConnected) this.load();
+    if (!this.data && !this.loading && this.isConnected && Date.now() >= (this.retryAt || 0)) this.load();
   }
   get hass() { return this._hass; }
   set panel(value) { this._panel = value; }
@@ -58,27 +66,49 @@ class FollowUpPanel extends HTMLElement {
     const id = new URLSearchParams(location.search).get("automation");
     if (!force && this.data && this.entityId === id) return;
     if (this.dirty && !window.confirm(this.t("unsaved"))) return;
+    // Only the newest request may change what is shown: a late answer belongs
+    // to another automation and must never replace the plan being edited.
+    const request = this.request = (this.request || 0) + 1;
     this.loading = true;
     this.entityId = id;
     this.error = "";
     try {
       await this.hass.loadFragmentTranslation?.("config");
       await this.hass.loadBackendTranslation?.("device_automation");
-      this.data = await this.api("get");
-      this.plan = id ? structuredClone(this.data.plans[id] || await this.api("propose", { entity_id: id })) : null;
+      const data = await this.api("get");
+      if (request !== this.request) return;
+      this.data = data;
+      this.retryAt = 0;
+      const plan = id ? structuredClone(data.plans[id] || await this.api("propose", { entity_id: id })) : null;
+      if (request !== this.request) return;
+      this.plan = plan;
       this.dirty = false;
       this.inspection = null;
-    } catch (error) { this.error = this.t(error.message) === error.message ? this.t("error") : this.t(error.message); }
-    finally { this.loading = false; this.render(); }
+    } catch (error) {
+      if (request !== this.request) return;
+      this.error = this.t(error.message) === error.message ? this.t("error") : this.t(error.message);
+      this.plan = null;
+      this.retryAt = Date.now() + RETRY_MS;
+    } finally { if (request === this.request) { this.loading = false; this.render(); } }
   }
   async refreshStatus() {
-    if (!this.isConnected || !this.data || this.loading) return;
+    // Nothing to update while no automation is open or the page is hidden.
+    const id = this.entityId;
+    if (!this.isConnected || !this.data || this.loading || !id || document.hidden) return;
+    try {
+      const current = await this.api("status", { entity_id: id });
+      if (id !== this.entityId || !this.data) return;
+      for (const [key, run] of Object.entries(this.data.runs)) if (run.entity_id === id) delete this.data.runs[key];
+      Object.assign(this.data.runs, current.runs);
+      if (this.shadowRoot.querySelector("#run-status")) this.renderStatus();
+    } catch { /* The next poll retries; editing remains intact. */ }
+  }
+  async refreshHistory() {
     try {
       const current = await this.api("get");
       this.data.runs = current.runs;
       this.data.incidents = current.incidents;
-      if (this.shadowRoot.querySelector("#run-status")) this.renderStatus();
-    } catch { /* The next poll retries; editing remains intact. */ }
+    } catch { /* Show the reports already loaded. */ }
   }
   button(label, handler, parent, kind = "") {
     const button = node("button", this.t(label));
@@ -86,7 +116,7 @@ class FollowUpPanel extends HTMLElement {
     button.addEventListener("click", async () => {
       button.disabled = true;
       try { await handler(); } catch (error) {
-        this.error = messages[this.lang]?.[error.message] || this.t("invalid");
+        this.error = this.t(error.message) === error.message ? this.t("invalid") : this.t(error.message);
         this.showMessage(this.error, true);
       } finally { button.disabled = false; }
     });
@@ -129,6 +159,10 @@ class FollowUpPanel extends HTMLElement {
   editor(key, checkpoint, parent) {
     const section = node("section");
     section.append(node("h3", this.t(key)));
+    const json = node("textarea", undefined, { rows: 7, spellcheck: false });
+    // Keep the text field in step with the visual editor, or it would overwrite newer changes.
+    const sync = () => { json.value = JSON.stringify(checkpoint[key] || [], null, 2); json.setCustomValidity(""); };
+    sync();
     const nativeTag = key === "actions" ? "ha-automation-action" : "ha-automation-condition";
     if (customElements.get(nativeTag)) {
       const editor = node(nativeTag);
@@ -139,7 +173,7 @@ class FollowUpPanel extends HTMLElement {
       editor[key === "actions" ? "actions" : "conditions"] = checkpoint[key] || [];
       editor.addEventListener("value-changed", (event) => {
         event.stopPropagation();
-        if (event.detail?.value !== undefined) { checkpoint[key] = event.detail.value; this.dirty = true; }
+        if (event.detail?.value !== undefined) { checkpoint[key] = event.detail.value; this.dirty = true; sync(); }
       });
       section.append(editor);
     } else if (customElements.get("ha-form")) {
@@ -152,6 +186,7 @@ class FollowUpPanel extends HTMLElement {
         event.stopPropagation();
         checkpoint[key] = event.detail.value[key] || [];
         this.dirty = true;
+        sync();
       });
       section.append(form);
     } else {
@@ -159,7 +194,6 @@ class FollowUpPanel extends HTMLElement {
     }
     const details = node("details");
     details.append(node("summary", this.t("advanced")));
-    const json = node("textarea", undefined, { value: JSON.stringify(checkpoint[key] || [], null, 2), rows: 7, spellcheck: false });
     json.setAttribute("aria-label", `${this.t(key)} JSON`);
     json.addEventListener("change", () => {
       try {
@@ -191,7 +225,7 @@ class FollowUpPanel extends HTMLElement {
     this.shadowRoot.append(main);
     const nav = node("nav");
     this.button("overview", () => { if (!this.dirty || window.confirm(this.t("unsaved"))) { this.dirty = false; navigate("/follow-up"); } }, nav);
-    this.button("history", () => this.renderHistory(), nav);
+    this.button("history", async () => { await this.refreshHistory(); this.renderHistory(); }, nav);
     const configLink = node("a", this.t("configuration"), { href: "/config/integrations/integration/follow_up" });
     configLink.addEventListener("click", (event) => { event.preventDefault(); navigate(configLink.getAttribute("href")); });
     nav.append(configLink);
@@ -274,12 +308,14 @@ class FollowUpPanel extends HTMLElement {
       main.append(card);
     });
     const toolbar = node("div", undefined, { className: "toolbar" });
-    this.button("save", async () => { await this.api("save", { entity_id: this.entityId, plan: this.plan }); this.dirty = false; await this.load(true); this.showMessage(this.t("saved")); }, toolbar, "primary");
+    // An answer which arrives after another automation was opened is discarded.
+    const here = (id) => id === this.entityId;
+    this.button("save", async () => { const id = this.entityId; await this.api("save", { entity_id: id, plan: this.plan }); if (!here(id)) return; this.dirty = false; await this.load(true); this.showMessage(this.t("saved")); }, toolbar, "primary");
     const tools = node("details"); tools.append(node("summary", this.t("more_options")));
     const toolButtons = node("div", undefined, { className: "grid" }); tools.append(toolButtons);
-    this.button("add", () => { this.plan.checkpoints.push({ id: `step-${crypto.randomUUID()}`, name: this.t("title"), enabled: false, delay: 0, guard_delay: 0, guards: [], checks: [], actions: [], warnings: [] }); this.dirty = true; this.render(); }, toolButtons);
-    this.button("inspect", async () => { this.inspection = await this.api("inspect", { entity_id: this.entityId, plan: this.plan }); this.render(); }, toolButtons);
-    this.button("generate", async () => { if (!window.confirm(this.t("regenerateConfirm"))) return; this.plan = await this.api("propose", { entity_id: this.entityId }); this.dirty = true; this.render(); }, toolButtons);
+    this.button("add", () => { this.plan.checkpoints.push({ id: newId(new Set(this.plan.checkpoints.map((item) => item.id))), name: this.t("title"), enabled: false, delay: 0, guard_delay: 0, guards: [], checks: [], actions: [], warnings: [] }); this.dirty = true; this.render(); }, toolButtons);
+    this.button("inspect", async () => { const id = this.entityId; const result = await this.api("inspect", { entity_id: id, plan: this.plan }); if (!here(id)) return; this.inspection = result; this.render(); }, toolButtons);
+    this.button("generate", async () => { if (!window.confirm(this.t("regenerateConfirm"))) return; const id = this.entityId; const plan = await this.api("propose", { entity_id: id }); if (!here(id)) return; this.plan = plan; this.dirty = true; this.render(); }, toolButtons);
     this.button("cancel", async () => { await this.api("cancel", { entity_id: this.entityId }); await this.refreshStatus(); }, toolButtons);
     this.button("delete", async () => { if (!window.confirm(this.t("deleteConfirm"))) return; await this.api("delete", { entity_id: this.entityId }); this.dirty = false; navigate("/follow-up"); }, toolButtons, "danger");
     main.append(tools, toolbar, node("div", undefined, { id: "run-status", className: "card" }));

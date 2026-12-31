@@ -1,6 +1,6 @@
 # Follow Up
 
-**Version 0.1.2 — local test release.**
+**Version 0.1.4 — local test release.**
 
 The main screen now shows readable device outcomes and two choices:
 **Complete the action** (default) or **Bring back state — roll back**.
@@ -11,7 +11,8 @@ device names automatically. Trigger conditions receive the source trigger list.
 
 Rollback captures supported targets before the original automation starts,
 persists that snapshot and uses Home Assistant's state reproduction services.
-It verifies device feedback afterwards; a successful service call alone never
+It verifies device feedback afterwards (accepting the small rounding which devices
+add to brightness and colour values); a successful service call alone never
 counts as a successful rollback. A new trigger or a manual change cancels the
 old run. Commands already sent to a device cannot be recalled.
 Missing historical snapshots (including missed triggers during downtime) never
@@ -37,8 +38,8 @@ conditions and actions edited using Home Assistant's own automation components.
 
 Open this link on your phone. The My Home Assistant page may ask for your own HA
 address the first time, then opens this custom repository inside HA. Download the
-integration there; if necessary, show beta/pre-release versions to select
-`v0.1.2-test.1`. Restart Home Assistant Core, then select **Settings → Devices &
+integration there; if necessary, show beta/pre-release versions and select the
+newest test release. Restart Home Assistant Core, then select **Settings → Devices &
 services → Add integration → Follow Up** and reload the HA app/browser.
 
 The ZIP under GitHub Releases is an alternative for manual installation. A ZIP
@@ -76,12 +77,17 @@ this repository does not claim that inclusion or start a submission automaticall
   which was already there before the action was due only counts once it is due.
 - A new trigger cancels the previous generation. Recovery does not rerun the
   entire original automation, avoiding a loop which repeatedly turns a lamp on.
+  A recovery which itself triggers the automation does not start a new round either,
+  so the attempt limit also holds for an automation triggered by its own target.
 - Guard conditions must still hold. A PIR `off` condition and its cooldown remain
   prerequisites for a suggested light-off recovery. Delays following the wait remain enforced.
   Guards decide whether a recovery may be sent, never whether a result counts: once the
   result has been reached the follow-up ends, even if the conditions no longer apply.
 - Plans, deadlines, attempts and incident reports are stored locally in HA storage.
   Pending rounds are restored after a Core restart. No external service or AI is used.
+  What a trigger carried (a webhook's payload, for example) is kept only while its round
+  is running and is never sent to the browser. Removing the integration under Devices &
+  services deletes its saved follow-ups, rounds and reports.
 - Every round has a deadline. Once the action was expected, recovery stops when the retry
   window — (attempts + 1) × (interval + device response time), just over two hours by
   default — has passed; the round is then reported as failed with the reason "expired".
@@ -89,16 +95,25 @@ this repository does not claim that inclusion or start a submission automaticall
   dropped without a report. After a long outage old rounds are closed instead of acting.
 - Independent trigger listeners can detect a trigger even when the original
   automation does not start its actions. On startup, simple daily clock triggers
-  missed within the retry window can be caught up. Disabled automations are respected.
+  missed within the retry window can be caught up. Disabled automations and disabled
+  triggers are respected.
   A trigger whose conditions are false stops the previous round, except when the
   automation has just started and made its own conditions false by acting.
+  A follow-up whose conditions ask which trigger fired needs this independent monitoring:
+  saving it without is refused with an explanation, and you are notified about one saved earlier.
+- Every follow-up is checked on its own, so a slow device or notification service only
+  delays that follow-up. A notification gets the same 60 seconds as a recovery.
 - Reports contain outcomes, action paths/checkpoint IDs, attempt history and error
   classes. Original action payloads and trigger variables are not copied into incident reports.
   Records are retained for 30 days by default, capped at the most recent 500 reports.
 - Optional persistent notifications and `notify.mobile_app_…` delivery link to
   the automation's Follow Up page. Reports are available there under Incident reports.
 - Changing the source automation pauses its saved follow-ups until you review
-  and save them again. A read-only condition check runs no recovery actions.
+  and save them again, and you get a notification that monitoring is paused. If a
+  follow-up cannot be started — a device that is slow at start-up, for example — Follow Up
+  tries again by itself after 15, 30, 60, 120 and 300 seconds and only then notifies you.
+  A pause ends by itself once the automation fits the saved follow-ups again.
+  A read-only condition check runs no recovery actions.
 
 ## Automatic inference and explicit checks
 
@@ -107,6 +122,8 @@ lights, switches, fans, input booleans and humidifiers; cover open/close; lock/u
 select/input-select options; and climate mode or target-temperature actions.
 Common device actions can resolve their HA entity-registry IDs before proposing a check.
 The original action remains the recovery action.
+A suggestion never has more follow-ups than can be saved (64), and nothing after a
+`stop` on a path is followed up.
 
 Suggestions whose recovery would unlock, open or disarm something are never enabled
 automatically. They are shown as disabled drafts with a note; enable such a follow-up

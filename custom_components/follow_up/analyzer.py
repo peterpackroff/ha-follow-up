@@ -9,6 +9,8 @@ from copy import deepcopy
 from datetime import timedelta
 from typing import Any
 
+from .const import MAX_CHECKPOINTS
+
 
 def as_list(value: Any) -> list:
     if value is None:
@@ -69,6 +71,15 @@ def _sensitive(action: dict) -> bool:
     return isinstance(verb, str) and verb in _SENSITIVE_VERBS
 
 
+def needs_trigger(value: Any) -> bool:
+    """Conditions which can only be evaluated with the trigger that started the run."""
+    if isinstance(value, dict):
+        return value.get("condition") == "trigger" or any(needs_trigger(v) for v in value.values())
+    if isinstance(value, list):
+        return any(needs_trigger(v) for v in value)
+    return isinstance(value, str) and "trigger." in value and not _literal(value)
+
+
 def infer_checks(action: dict, resolve_entity=None) -> list[dict]:
     """Infer only outcomes with an unambiguous reported state."""
     if (
@@ -80,6 +91,8 @@ def infer_checks(action: dict, resolve_entity=None) -> list[dict]:
         entity_id = action.get("entity_id", "")
         if resolve_entity:
             entity_id = resolve_entity(entity_id)
+        if not isinstance(action["type"], str):
+            return []
         verb = {"open": "open_cover", "close": "close_cover"}.get(action["type"], action["type"])
         action = {
             "action": f"{action.get('domain', '')}.{verb}",
@@ -89,8 +102,11 @@ def infer_checks(action: dict, resolve_entity=None) -> list[dict]:
     if not isinstance(service, str) or not _literal(action):
         return []
     domain, _, verb = service.partition(".")
-    target = action.get("target", {})
-    data = action.get("data", action.get("service_data", {})) or {}
+    target = action.get("target") or {}
+    data = action.get("data", action.get("service_data")) or {}
+    # Hand-written YAML can hold text or nothing where a mapping belongs.
+    if not isinstance(target, dict) or not isinstance(data, dict):
+        return []
     if set(target) - {"entity_id"}:
         return []
     entities = as_list(target.get("entity_id", data.get("entity_id")))
@@ -185,6 +201,7 @@ def suggest(config: dict, defaults: dict, resolve_entity=None) -> dict:
             "delay": 0.0,
             "guard_delay": 0.0,
             "wait": False,
+            "stopped": False,
             "last": None,
             "source": "",
             "warnings": [],
@@ -197,13 +214,17 @@ def suggest(config: dict, defaults: dict, resolve_entity=None) -> dict:
             location = f"{prefix}/{i}"
             if not isinstance(action, dict):
                 for state in states:
-                    state["warnings"].append("unsupported_action")
+                    if not state["stopped"]:
+                        state["warnings"].append("unsupported_action")
                 continue
             if action.get("enabled") is False:
                 continue
             if "choose" in action or "if" in action:
                 expanded = []
                 for state in states:
+                    if state["stopped"]:
+                        expanded.append(state)
+                        continue
                     if "if" in action:
                         branches = [
                             (as_list(action["if"]), action.get("then", []), "then"),
@@ -225,7 +246,9 @@ def suggest(config: dict, defaults: dict, resolve_entity=None) -> dict:
                         ]
                     else:
                         branches, previous = [], []
-                        for j, choice in enumerate(action["choose"]):
+                        for j, choice in enumerate(as_list(action["choose"])):
+                            if not isinstance(choice, dict):
+                                continue
                             conds = as_list(choice.get("conditions"))
                             guards = (
                                 [
@@ -260,13 +283,16 @@ def suggest(config: dict, defaults: dict, resolve_entity=None) -> dict:
                         child["guards"].extend(guards)
                         expanded.extend(walk(branch, [child], f"{location}/{name}"))
                 states = expanded
-                if len(states) > 64:
+                if len(states) > MAX_CHECKPOINTS:
                     raise ValueError("too_many_branches")
                 continue
             if "sequence" in action:
                 states = walk(action["sequence"], states, location)
                 continue
             for state in states:
+                if state["stopped"]:
+                    # A stop ends the whole run: nothing after it happens on this path.
+                    continue
                 if "delay" in action:
                     try:
                         duration = seconds(action["delay"])
@@ -306,6 +332,7 @@ def suggest(config: dict, defaults: dict, resolve_entity=None) -> dict:
                 elif "stop" in action:
                     state["warnings"].append("stop_path")
                     state["last"] = None
+                    state["stopped"] = True
                 else:
                     state["warnings"].append("unsupported_action")
                     state["last"] = None
@@ -353,7 +380,8 @@ def suggest(config: dict, defaults: dict, resolve_entity=None) -> dict:
             # Like every warning this leaves the suggestion a disabled draft.
             state["warnings"].append(OWNER_MUST_ENABLE)
             warnings.append(OWNER_MUST_ENABLE)
-        transition = action.get("data", {}).get("transition", 0)
+        data = action.get("data")
+        transition = data.get("transition", 0) if isinstance(data, dict) else 0
         try:
             transition = seconds(transition)
         except ValueError, TypeError:
