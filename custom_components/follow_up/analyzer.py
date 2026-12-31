@@ -48,6 +48,27 @@ def _literal(value: Any) -> bool:
     return "{{" not in str(value) and "{%" not in str(value)
 
 
+# Repeating these lowers physical security, so the owner enables them explicitly.
+OWNER_MUST_ENABLE = "owner_must_enable"
+_SENSITIVE_VERBS = {
+    "unlock",
+    "open",
+    "open_cover",
+    "open_cover_tilt",
+    "open_tilt",
+    "open_valve",
+    "alarm_disarm",
+    "disarm",
+}
+
+
+def _sensitive(action: dict) -> bool:
+    """Service or device action which unlocks, opens or disarms."""
+    service = action.get("action", action.get("service"))
+    verb = service.rpartition(".")[2] if isinstance(service, str) else action.get("type")
+    return isinstance(verb, str) and verb in _SENSITIVE_VERBS
+
+
 def infer_checks(action: dict, resolve_entity=None) -> list[dict]:
     """Infer only outcomes with an unambiguous reported state."""
     if (
@@ -328,6 +349,10 @@ def suggest(config: dict, defaults: dict, resolve_entity=None) -> dict:
         if not checks:
             state["warnings"].append("custom_check_required")
             warnings.append("custom_check_required")
+        if any(_sensitive(item) for item in recovery_actions or [action]):
+            # Like every warning this leaves the suggestion a disabled draft.
+            state["warnings"].append(OWNER_MUST_ENABLE)
+            warnings.append(OWNER_MUST_ENABLE)
         transition = action.get("data", {}).get("transition", 0)
         try:
             transition = seconds(transition)

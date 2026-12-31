@@ -69,15 +69,29 @@ this repository does not claim that inclusion or start a submission automaticall
 - By default: verify every 120 seconds, at most 60 recovery attempts, then notify
   if the final verification still fails. A successful verification stops that follow-up.
   Global defaults are configured under Devices & services; each automation can override them.
+- The expected result counts as soon as the device has reported it for the device
+  response time (5 seconds by default), also before the first scheduled check.
+  If somebody changes it again afterwards — locks a door the automation unlocked,
+  for example — that is not a failure and the action is not repeated. A result
+  which was already there before the action was due only counts once it is due.
 - A new trigger cancels the previous generation. Recovery does not rerun the
   entire original automation, avoiding a loop which repeatedly turns a lamp on.
 - Guard conditions must still hold. A PIR `off` condition and its cooldown remain
   prerequisites for a suggested light-off recovery. Delays following the wait remain enforced.
+  Guards decide whether a recovery may be sent, never whether a result counts: once the
+  result has been reached the follow-up ends, even if the conditions no longer apply.
 - Plans, deadlines, attempts and incident reports are stored locally in HA storage.
   Pending rounds are restored after a Core restart. No external service or AI is used.
+- Every round has a deadline. Once the action was expected, recovery stops when the retry
+  window — (attempts + 1) × (interval + device response time), just over two hours by
+  default — has passed; the round is then reported as failed with the reason "expired".
+  A round still waiting for its conditions 24 hours after its earliest expected time is
+  dropped without a report. After a long outage old rounds are closed instead of acting.
 - Independent trigger listeners can detect a trigger even when the original
   automation does not start its actions. On startup, simple daily clock triggers
   missed within the retry window can be caught up. Disabled automations are respected.
+  A trigger whose conditions are false stops the previous round, except when the
+  automation has just started and made its own conditions false by acting.
 - Reports contain outcomes, action paths/checkpoint IDs, attempt history and error
   classes. Original action payloads and trigger variables are not copied into incident reports.
   Records are retained for 30 days by default, capped at the most recent 500 reports.
@@ -93,6 +107,10 @@ lights, switches, fans, input booleans and humidifiers; cover open/close; lock/u
 select/input-select options; and climate mode or target-temperature actions.
 Common device actions can resolve their HA entity-registry IDs before proposing a check.
 The original action remains the recovery action.
+
+Suggestions whose recovery would unlock, open or disarm something are never enabled
+automatically. They are shown as disabled drafts with a note; enable such a follow-up
+yourself if you want it. Follow-ups that were already saved are not changed.
 
 Anything whose result is not safely inferable — e.g. toggles, notifications,
 scenes, dynamic targets, loops, parallel scripts, complex waits or ambiguous

@@ -55,3 +55,15 @@ test("failure mode is explicit, defaults to repeat and preserves checkpoints whe
   assert.deepEqual(f.panel.plan.checkpoints, f.plan.checkpoints);
   f.close();
 });
+test("a follow-up the owner must enable says so, and an expired run has a reason, in both languages", async () => {
+  const { messages } = await import(dataModule(await readFile(new URL("messages.js", root), "utf8")));
+  for (const [language, text] of [["en", /never enabled automatically/], ["da", /aktiveres aldrig automatisk/]]) {
+    const f = await fixture(language);
+    Object.assign(f.panel.plan.checkpoints[0], { enabled: false, warnings: ["owner_must_enable"] });
+    f.panel.render();
+    assert.match(f.panel.shadowRoot.textContent, text);
+    assert.notEqual(messages[language].expired, undefined);
+    assert.notEqual(messages[language].expired, messages[language === "en" ? "da" : "en"].expired);
+    f.close();
+  }
+});
