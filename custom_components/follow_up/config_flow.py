@@ -26,9 +26,12 @@ def settings_schema(settings):
         )
     for key in ("notify", "stop_on_manual", "watch_triggers"):
         fields[probatio.Required(key, default=settings[key])] = selector.BooleanSelector()
-    fields[probatio.Optional("notify_action", default=settings.get("notify_action", ""))] = (
-        selector.TextSelector()
-    )
+    # A suggested value can be emptied again; a default would come straight back.
+    fields[
+        probatio.Optional(
+            "notify_action", description={"suggested_value": settings.get("notify_action", "")}
+        )
+    ] = selector.TextSelector()
     return probatio.Schema(fields)
 
 
@@ -75,7 +78,7 @@ class FollowUpOptionsFlow(config_entries.OptionsFlowWithReload):
         return self.async_show_form(
             step_id="init",
             data_schema=settings_schema(
-                {**DEFAULTS, **self.config_entry.options, **(user_input or {})}
+                {**DEFAULTS, **(self.config_entry.options if user_input is None else user_input)}
             ),
             errors=errors,
         )

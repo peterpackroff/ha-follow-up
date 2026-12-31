@@ -1,6 +1,6 @@
 # Installér Follow Up på Raspberry Pi og test fra telefonen
 
-## Version 0.1.2: vælg kun, hvad der skal ske ved fejl
+## Version 0.1.4: vælg kun, hvad der skal ske ved fejl
 
 Åbn automationens **Follow up**. Vælg **Gennemfør handlingen** eller
 **Bring back state — rul tilbage**, vælg interval og antal forsøg, og afkryds
@@ -35,7 +35,7 @@ frontend-komponenter; se afsnittet om menuen i README.
 2. Linket åbner Follow Up som et brugerdefineret integrationsrepository i din HA.
    Vælg at tilføje repositoryet, og download integrationen dér.
 3. Hvis testversionen ikke vises, vælg at vise beta-/prerelease-versioner i
-   repositoryets versionsvalg, og vælg `v0.1.2-test.1`.
+   repositoryets versionsvalg, og vælg den nyeste testversion.
 4. Genstart **Home Assistant Core**. Tilføj derefter **Follow Up** under
    **Indstillinger → Enheder og tjenester → Tilføj integration**.
 5. Genindlæs HA-appen/browseren, og åbn **Follow up** fra automationens tre prikker.
@@ -103,6 +103,20 @@ standarderne lidt over to timer. Kørslen meldes da som fejlet med årsagen «Ud
 En kørsel, der stadig venter på sine betingelser 24 timer efter det tidligst
 forventede tidspunkt, kasseres uden rapport. Har HA været nede i længere tid,
 lukkes gamle kørsler derfor i stedet for at udføre handlingen.
+
+Hvis overvågningen sættes på pause, får du en besked i Home Assistant. Det sker,
+når automationen er ændret (gennemgå og gem opfølgningerne), eller når en
+opfølgning ikke kunne startes, fx fordi en enhed er langsom ved opstart. I det
+sidste tilfælde prøver Follow Up selv igen efter 15, 30, 60, 120 og 300 sekunder
+og giver først derefter besked. Pausen ophører af sig selv, når automationen igen
+passer til de gemte opfølgninger.
+
+En opfølgning, hvis betingelser afhænger af, hvilken trigger der startede
+automationen, kræver **Overvåg automationens triggere uafhængigt** under
+**Flere indstillinger**. Uden den afvises gemningen med en forklaring.
+
+Den valgfri mobilnotifikation under **Enheder og tjenester** kan tømmes igen:
+slet teksten i feltet, og gem.
 Fysiske kontakter kan ikke altid genkendes som manuelle ændringer; afkrydsningen
 om manuelt stop bruger den brugerkontekst, som HA medsender.
 
@@ -117,7 +131,7 @@ selv til nogen liste og opretter ingen GitHub Actions.
 ## Opdatering og afinstallation
 
 **Hvis Follow Up allerede er tilføjet, men menupunktet mangler:** Åbn Follow Up
-i Marketplace/HACS, vælg version `v0.1.2-test.1`, og installér opdateringen.
+i Marketplace/HACS, vælg den nyeste testversion, og installér opdateringen.
 Genstart Core, og luk derefter HA-appen helt og åbn den igen. Du skal ikke tilføje
 integrationen en gang til. Version 0.1.1 understøtter flere af HA's menutyper og
 ændrer frontend-modulets cache-id. Den manglende menu hos ejeren skal stadig
@@ -127,6 +141,8 @@ Ved manuel opdatering erstattes kun `custom_components/follow_up` med den nye
 version, hvorefter Core genstartes. Opsætning og historik ligger i HA's lokale
 `.storage/follow_up`; den mappe skal ikke kopieres til GitHub.
 
-Fjern først integrationen via Enheder og tjenester, fjern derefter dens
+Fjern først integrationen via Enheder og tjenester. Dermed slettes også dens gemte
+opfølgninger, kørsler og hændelsesrapporter (`.storage/follow_up`), så intet gammelt
+vågner op ved en senere installation. Fjern derefter dens
 `custom_components/follow_up`-mappe, og genstart Core. De oprindelige automationer
 er ikke omskrevet af Follow Up.

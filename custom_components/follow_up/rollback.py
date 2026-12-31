@@ -52,6 +52,27 @@ ATTRIBUTES = {
 }
 
 
+# Devices round a restored value to their own scale, so an exact comparison would
+# report a successful restore as failed. Each allowance is one such rounding step.
+TOLERANCE = {
+    # 0-255 here, 0-254 steps or whole per cent on the device.
+    "brightness": 3,
+    # Hue and saturation in 254 steps: up to 0.71 degrees and 0.2 per cent.
+    "hs_color": 2,
+    # Derived from the same hue step.
+    "rgb_color": 3,
+    "rgbw_color": 3,
+    "rgbww_color": 3,
+}
+
+
+def tolerance(key, value):
+    if key == "color_temp_kelvin" and isinstance(value, (int, float)):
+        # Colour temperature is set in whole mireds; one mired is this many kelvin.
+        return value * value / 1_000_000 + 1
+    return TOLERANCE.get(key, 0.1)
+
+
 def targets(actions, resolve=lambda entity_id: entity_id):
     result = set()
     for action in actions:
@@ -59,17 +80,20 @@ def targets(actions, resolve=lambda entity_id: entity_id):
             raise ValueError("rollback_unavailable")
         service = action.get("action", action.get("service", ""))
         if not service and "device_id" in action:
-            verb = {"open": "open_cover", "close": "close_cover"}.get(
-                action.get("type"), action.get("type")
-            )
+            kind = action.get("type")
+            verb = {"open": "open_cover", "close": "close_cover"}.get(str(kind), kind)
             service = f"{action.get('domain')}.{verb}"
+        target = action.get("target") or {}
+        data = action.get("data") or {}
+        # Hand-written YAML can hold text or nothing where a mapping belongs.
+        if (
+            not isinstance(service, str)
+            or not isinstance(target, dict)
+            or not isinstance(data, dict)
+        ):
+            raise ValueError("rollback_unavailable")
         domain, _, verb = service.partition(".")
-        target = action.get("target", {})
-        entities = as_list(
-            target.get(
-                "entity_id", action.get("entity_id", action.get("data", {}).get("entity_id"))
-            )
-        )
+        entities = as_list(target.get("entity_id", action.get("entity_id", data.get("entity_id"))))
         if (
             domain not in VERBS
             or verb not in VERBS[domain]
@@ -125,9 +149,10 @@ def matches(hass, states):
             return False
         for key, value in saved["attributes"].items():
             actual = current.attributes.get(key)
+            allowed = tolerance(key, value)
             if isinstance(value, (list, tuple)) and isinstance(actual, (list, tuple)):
                 if len(value) != len(actual) or any(
-                    abs(a - b) > 0.1 for a, b in zip(value, actual, strict=True)
+                    abs(a - b) > allowed for a, b in zip(value, actual, strict=True)
                 ):
                     return False
             elif (
@@ -135,7 +160,7 @@ def matches(hass, states):
                 and not isinstance(value, bool)
                 and isinstance(actual, (int, float))
             ):
-                if abs(actual - value) > 0.1:
+                if abs(actual - value) > allowed:
                     return False
             elif actual != value:
                 return False

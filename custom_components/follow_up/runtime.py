@@ -17,14 +17,22 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import condition, trigger
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.script import Script, async_validate_actions_config
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from . import rollback
-from .analyzer import OWNER_MUST_ENABLE, as_list, fingerprint, suggest
-from .const import DEFAULTS, DOMAIN, MAX_WAIT, TERMINAL
+from .analyzer import OWNER_MUST_ENABLE, as_list, fingerprint, needs_trigger, suggest
+from .const import (
+    ACTION_TIMEOUT,
+    DEFAULTS,
+    DOMAIN,
+    MAX_CHECKPOINTS,
+    MAX_WAIT,
+    RETRY_DELAYS,
+    TERMINAL,
+)
 
 LOGGER = logging.getLogger(__name__)
 # The independent trigger and the real automation report the same event this close together.
@@ -43,6 +51,31 @@ def _jsonable(value):
     if value is None or isinstance(value, (str, bool, int, float)):
         return value
     return str(value)
+
+
+# What the panel shows of a run. Trigger content (webhook payloads and ids,
+# calendar entries, spoken sentences) and state snapshots never leave the server.
+RUN_SUMMARY = ("entity_id", "checkpoint_id", "status", "reason", "attempts")
+# What the panel needs to name a trigger; e.g. a webhook id is not among it.
+TRIGGER_LABEL = ("id", "alias", "trigger", "platform", "at", "event", "offset", "entity_id", "to")
+
+
+def _trigger_labels(triggers):
+    result = []
+    for item in as_list(triggers):
+        if not isinstance(item, dict):
+            continue
+        label = {key: item[key] for key in TRIGGER_LABEL if key in item}
+        if "triggers" in item:
+            label["triggers"] = _trigger_labels(item["triggers"])
+        result.append(label)
+    return result
+
+
+def _scrub(run):
+    """A finished run keeps its outcome, not the trigger content or the snapshot."""
+    run["variables"] = {}
+    run["before"] = []
 
 
 def validate_settings(value):
@@ -81,10 +114,15 @@ class FollowUpManager:
         self.store = Store(hass, 1, DOMAIN)
         self.data = {"plans": {}, "runs": {}, "incidents": []}
         self.unsubs = []
-        self.trigger_unsubs = []
+        self.started_unsub = None
+        self.trigger_unsubs = {}
         self.compiled = {}
         self.scripts = {}
-        self.lock = asyncio.Lock()
+        # Plans are loaded, saved, deleted and attached by one caller at a time.
+        self.update_lock = asyncio.Lock()
+        self.checking = {}
+        self.retries = 0
+        self.retry_unsub = None
         self.closed = False
         self.last_arm = {}
         self.arm_locks = {}
@@ -102,18 +140,31 @@ class FollowUpManager:
         entity = self.entity(entity_id)
         return deepcopy(entity.raw_config) if entity and entity.raw_config else None
 
+    def status(self, entity_id=None):
+        """Run states without trigger content, snapshots or contexts."""
+        return {
+            key: {k: run.get(k) for k in RUN_SUMMARY}
+            for key, run in self.data["runs"].items()
+            if entity_id is None or run["entity_id"] == entity_id
+        }
+
     def snapshot(self):
+        self._prune()
         return _jsonable(
             {
-                **self.data,
+                "plans": self.data["plans"],
+                "runs": self.status(),
+                "incidents": self.data["incidents"],
                 "defaults": self.defaults,
                 "automations": [
                     {
                         "entity_id": e.entity_id,
                         "id": e.unique_id,
                         "name": e.name,
-                        "triggers": (e.raw_config or {}).get(
-                            "triggers", (e.raw_config or {}).get("trigger", [])
+                        "triggers": _trigger_labels(
+                            (e.raw_config or {}).get(
+                                "triggers", (e.raw_config or {}).get("trigger", [])
+                            )
                         ),
                     }
                     for e in self.entities()
@@ -125,43 +176,69 @@ class FollowUpManager:
         if not self.closed:
             self.store.async_delay_save(lambda: self.data, 1)
 
+    def _prune(self):
+        """Drop incident reports past their retention; return whether any went."""
+        cutoff = time.time() - self.defaults["retention_days"] * 86400
+        kept = [i for i in self.data["incidents"] if i["time"] >= cutoff][-500:]
+        changed = len(kept) != len(self.data["incidents"])
+        self.data["incidents"] = kept
+        return changed
+
+    async def _housekeeping(self, _now=None):
+        if self._prune():
+            self.changed()
+
     async def start(self):
         saved = await self.store.async_load()
         if saved:
             self.data = {key: saved.get(key, default) for key, default in self.data.items()}
+        for run in self.data["runs"].values():
+            if run["status"] in TERMINAL:
+                _scrub(run)
+        self._prune()
         self.unsubs.extend(
             [
                 self.hass.bus.async_listen("automation_triggered", self._automation_started),
                 self.hass.bus.async_listen("automation_reloaded", self._automations_reloaded),
                 self.hass.bus.async_listen(EVENT_STATE_CHANGED, self._state_changed),
                 async_track_time_interval(self.hass, self.tick, timedelta(seconds=1)),
+                async_track_time_interval(self.hass, self._housekeeping, timedelta(hours=1)),
             ]
         )
         if self.hass.is_running:
             await self.refresh()
             await self.catch_up()
         else:
-            self.unsubs.append(
-                self.hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, self._started)
+            self.started_unsub = self.hass.bus.async_listen_once(
+                EVENT_HOMEASSISTANT_STARTED, self._started
             )
 
     async def _started(self, _event):
+        # A one-shot listener removes itself; removing it again later logs an error.
+        self.started_unsub = None
         await self.refresh()
         await self.catch_up()
 
     async def close(self):
         self.closed = True
-        for task in self.restore_tasks.values():
-            task.cancel()
-        if self.restore_tasks:
-            await asyncio.gather(*self.restore_tasks.values(), return_exceptions=True)
-        for unsub in self.unsubs + self.trigger_unsubs:
-            unsub()
-        self.unsubs.clear()
-        self.trigger_unsubs.clear()
-        for script in list(self.scripts.values()):
-            await script.async_stop()
-        await self.store.async_save(self.data)
+        async with self.update_lock:
+            for task in self.restore_tasks.values():
+                task.cancel()
+            if self.restore_tasks:
+                await asyncio.gather(*self.restore_tasks.values(), return_exceptions=True)
+            if self.started_unsub:
+                self.started_unsub()
+                self.started_unsub = None
+            if self.retry_unsub:
+                self.retry_unsub()
+                self.retry_unsub = None
+            for unsub in [*self.unsubs, *self.trigger_unsubs.values()]:
+                unsub()
+            self.unsubs.clear()
+            self.trigger_unsubs.clear()
+            for script in list(self.scripts.values()):
+                await script.async_stop()
+            await self.store.async_save(self.data)
 
     async def compile_conditions(self, conditions):
         configs = [
@@ -178,7 +255,7 @@ class FollowUpManager:
         if not isinstance(plan.get("enabled"), bool):
             raise ValueError("invalid_enabled")
         checkpoints = plan.get("checkpoints")
-        if not isinstance(checkpoints, list) or not 1 <= len(checkpoints) <= 32:
+        if not isinstance(checkpoints, list) or not 1 <= len(checkpoints) <= MAX_CHECKPOINTS:
             raise ValueError("invalid_checkpoint_count")
         ids = set()
         for checkpoint in checkpoints:
@@ -213,6 +290,8 @@ class FollowUpManager:
                 )
         if plan["enabled"] and not any(c["enabled"] for c in checkpoints):
             raise ValueError("enabled_checkpoint_required")
+        if self._blind(plan):
+            raise ValueError("trigger_info_unavailable")
         if plan["on_failure"] == "restore":
             self.restore_targets(entity_id, plan)
         plan["source_hash"] = fingerprint(config)
@@ -220,82 +299,218 @@ class FollowUpManager:
         plan.pop("review_error", None)
         return plan
 
+    @staticmethod
+    def _blind(plan):
+        """An enabled follow-up asks which trigger fired, but nothing can tell it.
+
+        Only the independent trigger listener supplies that; the automation's own
+        start event does not carry it, so such a follow-up would wait for ever.
+        """
+        return bool(
+            plan.get("enabled")
+            and not plan.get("watch_triggers")
+            and any(
+                c.get("enabled") and needs_trigger([c.get("guards"), c.get("checks")])
+                for c in plan.get("checkpoints", [])
+            )
+        )
+
     async def save_plan(self, entity_id, plan):
-        plan = await self.validate_plan(entity_id, plan)
-        await self.cancel(entity_id, "settings_changed")
-        self.data["plans"][entity_id] = plan
-        await self.store.async_save(self.data)
-        await self.refresh()
+        async with self.update_lock:
+            plan = await self.validate_plan(entity_id, plan)
+            await self.cancel(entity_id, "settings_changed")
+            self.data["plans"][entity_id] = plan
+            await self.store.async_save(self.data)
+            await self._refresh({entity_id})
 
     async def delete_plan(self, entity_id):
-        await self.cancel(entity_id, "removed")
-        self.data["plans"].pop(entity_id, None)
-        await self.store.async_save(self.data)
-        await self.refresh()
+        async with self.update_lock:
+            await self.cancel(entity_id, "removed")
+            self.data["plans"].pop(entity_id, None)
+            await self.store.async_save(self.data)
+            await self._refresh({entity_id})
 
     async def refresh(self):
-        for unsub in self.trigger_unsubs:
+        async with self.update_lock:
+            await self._refresh()
+
+    def _detach(self, entity_id):
+        if unsub := self.trigger_unsubs.pop(entity_id, None):
             unsub()
-        self.trigger_unsubs.clear()
-        self.compiled.clear()
-        self.rollback_targets.clear()
-        for entity_id, plan in self.data["plans"].items():
-            config = self.config(entity_id)
-            if not config or fingerprint(config) != plan.get("source_hash"):
-                plan["needs_review"] = True
-                await self.cancel(entity_id, "configuration_changed")
-                continue
-            if not plan.get("enabled"):
-                continue
-            try:
-                if plan.get("on_failure") == "restore":
-                    self.rollback_targets[entity_id] = self.restore_targets(entity_id, plan)
-                top = await self.compile_conditions(
-                    config.get("conditions", config.get("condition", []))
+        for key in [key for key in self.compiled if key[0] == entity_id]:
+            del self.compiled[key]
+        self.rollback_targets.pop(entity_id, None)
+
+    async def _attach(self, entity_id, plan):
+        """Attach one plan; return why it stays paused, or None when it does not."""
+        config = self.config(entity_id)
+        if not config:
+            return "automation_not_found"
+        if fingerprint(config) != plan.get("source_hash"):
+            return "configuration_changed"
+        if not plan.get("enabled"):
+            return None
+        if plan.get("on_failure") == "restore":
+            self.rollback_targets[entity_id] = self.restore_targets(entity_id, plan)
+        top = await self.compile_conditions(config.get("conditions", config.get("condition", [])))
+        for checkpoint in plan["checkpoints"]:
+            if checkpoint["enabled"]:
+                self.compiled[(entity_id, checkpoint["id"])] = (
+                    await self.compile_conditions(checkpoint.get("guards", [])),
+                    await self.compile_conditions(checkpoint["checks"]),
+                    await async_validate_actions_config(
+                        self.hass, cv.SCRIPT_SCHEMA(checkpoint["actions"])
+                    ),
                 )
-                for checkpoint in plan["checkpoints"]:
-                    if checkpoint["enabled"]:
-                        self.compiled[(entity_id, checkpoint["id"])] = (
-                            await self.compile_conditions(checkpoint.get("guards", [])),
-                            await self.compile_conditions(checkpoint["checks"]),
-                            await async_validate_actions_config(
-                                self.hass, cv.SCRIPT_SCHEMA(checkpoint["actions"])
-                            ),
-                        )
-                if plan.get("watch_triggers"):
-                    configs = await trigger.async_validate_trigger_config(
-                        self.hass,
-                        cv.TRIGGER_SCHEMA(as_list(config.get("triggers", config.get("trigger")))),
-                    )
+        if plan.get("watch_triggers"):
+            configs = await trigger.async_validate_trigger_config(
+                self.hass,
+                cv.TRIGGER_SCHEMA(as_list(config.get("triggers", config.get("trigger")))),
+            )
 
-                    async def observed(variables, context=None, *, target=entity_id, check=top):
-                        if self.hass.states.is_state(target, "on"):
-                            # An automation which has just started may already have made
-                            # its own conditions false; that is not a rejected trigger.
-                            if check(variables) or self.just_started(target):
-                                await self.arm(target, variables, context, observed=True)
-                            else:
-                                await self.cancel(target, "trigger_conditions_false")
+            async def observed(variables, context=None, *, target=entity_id, check=top):
+                if not self.hass.states.is_state(target, "on"):
+                    return
+                if self._own_action(target, context):
+                    return
+                # An automation which has just started may already have made
+                # its own conditions false; that is not a rejected trigger.
+                if check(variables) or self.just_started(target):
+                    await self.arm(target, variables, context, observed=True)
+                else:
+                    await self.cancel(target, "trigger_conditions_false")
 
-                    unsub = await trigger.async_initialize_triggers(
-                        self.hass,
-                        configs,
-                        observed,
-                        DOMAIN,
-                        entity_id,
-                        lambda level, message, *args, **kwargs: LOGGER.log(level, message, *args),
-                        variables={"this": self.hass.states.get(entity_id)},
-                    )
-                    if unsub:
-                        self.trigger_unsubs.append(unsub)
-                    elif configs:
-                        raise ValueError("trigger_attach_failed")
+            unsub = await trigger.async_initialize_triggers(
+                self.hass,
+                configs,
+                observed,
+                DOMAIN,
+                entity_id,
+                lambda level, message, *args, **kwargs: LOGGER.log(level, message, *args),
+                variables={"this": self.hass.states.get(entity_id)},
+            )
+            if unsub:
+                self.trigger_unsubs[entity_id] = unsub
+            elif any(item.get("enabled", True) is not False for item in configs):
+                raise ValueError("trigger_attach_failed")
+        return None
+
+    async def _refresh(self, only=None, *, retry=False):
+        """Attach all plans, or only the named ones. The caller holds update_lock."""
+        if self.closed:
+            return
+        targets = [e for e in self.data["plans"] if only is None or e in only]
+        attached = {
+            *self.trigger_unsubs,
+            *(key[0] for key in self.compiled),
+            *self.rollback_targets,
+        }
+        for entity_id in attached if only is None else only:
+            self._detach(entity_id)
+        failed = {}
+        for entity_id in targets:
+            plan = self.data["plans"][entity_id]
+            try:
+                problem = await self._attach(entity_id, plan)
             except Exception as err:  # Isolation: one invalid automation cannot stop other plans.
-                plan["needs_review"] = True
-                plan["review_error"] = type(err).__name__
-                await self.cancel(entity_id, "validation_failed")
-                LOGGER.warning("Follow Up could not attach %s (%s)", entity_id, type(err).__name__)
+                problem = type(err).__name__
+                LOGGER.warning("Follow Up could not attach %s (%s)", entity_id, problem)
+            if problem is None:
+                # Also a plan paused earlier resumes once it can be attached again.
+                plan.pop("needs_review", None)
+                plan.pop("review_error", None)
+                continue
+            self._detach(entity_id)
+            plan["needs_review"] = True
+            if problem == "configuration_changed":
+                plan.pop("review_error", None)
+                await self.cancel(entity_id, "configuration_changed")
+            else:
+                # Possibly temporary (a device or the automation not ready yet).
+                plan["review_error"] = problem
+                failed[entity_id] = (
+                    "configuration_changed"
+                    if problem == "automation_not_found"
+                    else "validation_failed"
+                )
+        if not retry:
+            self.retries = 0
+        if self.retry_unsub:
+            self.retry_unsub()
+            self.retry_unsub = None
+        waiting = self.retries < len(RETRY_DELAYS) and any(
+            plan.get("enabled") and plan.get("review_error") for plan in self.data["plans"].values()
+        )
+        if waiting:
+            self.retry_unsub = async_call_later(self.hass, RETRY_DELAYS[self.retries], self._retry)
+            self.retries += 1
+        else:
+            # No further try is planned: the runs of plans that stay paused end here.
+            for entity_id, plan in self.data["plans"].items():
+                if plan.get("review_error"):
+                    await self.cancel(entity_id, failed.get(entity_id, "validation_failed"))
+        for entity_id in targets if only is None else only:
+            self._report(entity_id, waiting)
         self.changed()
+
+    async def _retry(self, _now=None):
+        """Try the plans again which could not be attached; the others are left alone."""
+        async with self.update_lock:
+            await self._refresh(
+                {e for e, plan in self.data["plans"].items() if plan.get("review_error")},
+                retry=True,
+            )
+
+    def _report(self, entity_id, retrying):
+        """Tell the owner when monitoring is paused or cannot work; withdraw it otherwise."""
+        plan = self.data["plans"].get(entity_id) or {}
+        paused = bool(plan.get("enabled") and plan.get("needs_review"))
+        state = self.hass.states.get(entity_id)
+        name = state.name if state else entity_id
+        danish = getattr(self.hass.config, "language", "en").startswith("da")
+        url = f"/follow-up?automation={entity_id}"
+        changed = not plan.get("review_error")
+        notices = {
+            # While attaching is still being retried there is nothing to report yet.
+            "paused": paused and (changed or not retrying),
+            "trigger": not paused and self._blind(plan),
+        }
+        texts = {
+            "paused": (
+                f"{name}: Follow Up er sat på pause for denne automation. "
+                + ("Automationen er ændret." if changed else "Overvågningen kunne ikke startes.")
+                + f" [Gennemgå og gem opfølgningerne]({url}) for at fortsætte."
+                if danish
+                else f"{name}: Follow Up is paused for this automation. "
+                + ("The automation has changed." if changed else "Monitoring could not be started.")
+                + f" [Review and save the follow-ups]({url}) to resume."
+            ),
+            "trigger": (
+                f"{name}: En opfølgning afhænger af, hvilken trigger der startede automationen, "
+                "men den uafhængige overvågning af triggere er slået fra, så den kan aldrig køre. "
+                f"[Åbn opfølgningerne]({url}), og slå «Overvåg automationens triggere "
+                "uafhængigt» til under Flere indstillinger."
+                if danish
+                else f"{name}: A follow-up depends on which trigger started the automation, but "
+                "independent trigger monitoring is switched off, so it can never run. "
+                f"[Open the follow-ups]({url}) and switch on “Independently monitor the "
+                "automation’s triggers” under More settings."
+            ),
+        }
+        try:
+            for kind, wanted in notices.items():
+                notification_id = f"follow_up_{kind}_{entity_id}"
+                if wanted:
+                    persistent_notification.async_create(
+                        self.hass,
+                        texts[kind],
+                        title=f"Follow Up: {name}",
+                        notification_id=notification_id,
+                    )
+                else:
+                    persistent_notification.async_dismiss(self.hass, notification_id)
+        except Exception as err:  # Reporting must never stop the plans from being attached.
+            LOGGER.warning("Follow Up could not update its notification (%s)", type(err).__name__)
 
     async def _automations_reloaded(self, _event):
         await self.refresh()
@@ -342,10 +557,26 @@ class FollowUpManager:
             previous and not previous[1] and time.monotonic() - previous[0] < SAME_TRIGGER_SECONDS
         )
 
+    def _own_action(self, entity_id, context):
+        """This trigger was caused by one of our own recovery or restore actions.
+
+        Starting a new run for it would reset the attempt count on every round.
+        """
+        if context is None:
+            return False
+        for run in self.data["runs"].values():
+            ours = {run.get("recovery_context"), *run.get("chain", [])} - {None}
+            if run["entity_id"] == entity_id and ours & {context.id, context.parent_id}:
+                if context.id not in ours:
+                    # What the automation does in that round belongs to the same chain.
+                    run["chain"] = [*run.get("chain", []), context.id][-10:]
+                return True
+        return False
+
     @callback
     def _automation_started(self, event):
         entity_id = event.data.get("entity_id")
-        if entity_id in self.data["plans"]:
+        if entity_id in self.data["plans"] and not self._own_action(entity_id, event.context):
             # Synchronous bus callback: capture before the action script executes.
             before = self.capture_before(entity_id)
             missing = self.result_missing(entity_id)
@@ -441,6 +672,7 @@ class FollowUpManager:
             run["status"] = "cancelled"
             run["reason"] = reason
             run["finished"] = time.time()
+            _scrub(run)
             if script := self.scripts.get(key):
                 await script.async_stop()
             if task := self.restore_tasks.get(key):
@@ -483,33 +715,44 @@ class FollowUpManager:
         )
 
     async def tick(self, _now=None):
-        if self.closed or not self.hass.is_running or self.lock.locked():
+        if self.closed or not self.hass.is_running:
             return
-        async with self.lock:
-            before = deepcopy(self.data)
-            now = time.time()
-            for key, run in list(self.data["runs"].items()):
-                if not self._current(key, run):
-                    continue
-                try:
-                    await self._check_run(key, run, now)
-                except Exception as err:
-                    run["last_error"] = type(err).__name__
-                    await self.finish(run, "failed", "verification_error")
-                    LOGGER.warning(
-                        "Follow Up verification failed for %s (%s)",
-                        run["entity_id"],
-                        type(err).__name__,
-                    )
-            cutoff = now - self.defaults["retention_days"] * 86400
-            self.data["incidents"] = [i for i in self.data["incidents"] if i["time"] >= cutoff][
-                -500:
-            ]
-            if self.data != before:
-                await self.store.async_save(self.data)
+        # Runs still busy from an earlier tick (a slow device) are left to finish.
+        due = [
+            (key, run)
+            for key, run in self.data["runs"].items()
+            if run["status"] not in TERMINAL and self.checking.get(key) is not run
+        ]
+        if not due:
+            return
+        now = time.time()
+        # One task per run: a slow device or notifier only holds up its own run.
+        changed = await asyncio.gather(*(self._check(key, run, now) for key, run in due))
+        if any(changed) and not self.closed:
+            await self.store.async_save(self.data)
+
+    async def _check(self, key, run, now):
+        """Check one run; return whether it changed and must be saved."""
+        self.checking[key] = run
+        before = deepcopy(run)
+        try:
+            await self._check_run(key, run, now)
+        except Exception as err:
+            run["last_error"] = type(err).__name__
+            LOGGER.warning(
+                "Follow Up verification failed for %s (%s)", run["entity_id"], type(err).__name__
+            )
+            await self.finish(run, "failed", "verification_error")
+        finally:
+            if self.checking.get(key) is run:
+                del self.checking[key]
+        return run != before
 
     async def _check_run(self, key, run, now):
         plan = self.data["plans"].get(run["entity_id"])
+        if plan and plan.get("review_error") and self.retry_unsub:
+            # Attaching is being tried again; the run is kept until that is settled.
+            return
         if (
             not plan
             or not plan.get("enabled")
@@ -535,6 +778,7 @@ class FollowUpManager:
             if run.get("due") is None:
                 # Its conditions never applied, so nothing was expected: no incident.
                 run["status"], run["reason"], run["finished"] = "cancelled", "expired", now
+                _scrub(run)
             elif confirmed:
                 await self._confirm(run, now, restoring)
             else:
@@ -614,7 +858,7 @@ class FollowUpManager:
             task = self.hass.async_create_task(rollback.restore(self.hass, run["before"], context))
             self.restore_tasks[key] = task
             try:
-                await asyncio.wait_for(task, timeout=60)
+                await asyncio.wait_for(task, timeout=ACTION_TIMEOUT)
             except (HomeAssistantError, TimeoutError) as err:
                 run["last_error"] = type(err).__name__
             except asyncio.CancelledError:
@@ -637,7 +881,9 @@ class FollowUpManager:
         )
         self.scripts[key] = script
         try:
-            await asyncio.wait_for(script.async_run(run["variables"], context), timeout=60)
+            await asyncio.wait_for(
+                script.async_run(run["variables"], context), timeout=ACTION_TIMEOUT
+            )
         except (HomeAssistantError, TimeoutError) as err:
             run["last_error"] = type(err).__name__
             run["history"].append(
@@ -650,6 +896,8 @@ class FollowUpManager:
             )
         finally:
             self.scripts.pop(key, None)
+            # Home Assistant keeps every script registered until it is unloaded.
+            await script.async_unload()
         if self._current(key, run):
             run["next_check"] = max(run["next_check"], time.time() + plan["settle_seconds"])
             self.changed()
@@ -676,6 +924,8 @@ class FollowUpManager:
         incident["time"] = run["finished"]
         incident["history"] = deepcopy(run.get("history", []))
         self.data["incidents"].append(incident)
+        self._prune()
+        _scrub(run)
         self.changed()
         plan = self.data["plans"].get(run["entity_id"], {})
         if status != "failed" or not plan.get("notify"):
@@ -689,27 +939,30 @@ class FollowUpManager:
             if danish
             else f"{name}: The expected outcome was not confirmed. [Open the incident report]({report_url})."
         )
-        persistent_notification.async_create(
-            self.hass,
-            message,
-            title=f"Follow Up: {name}",
-            notification_id=f"follow_up_{run['entity_id']}_{run['checkpoint_id']}",
-        )
-        if action := plan.get("notify_action"):
-            domain, service = action.split(".", 1)
-            try:
-                await self.hass.services.async_call(
-                    domain,
-                    service,
-                    {
-                        "title": f"Follow Up: {name}",
-                        "message": message,
-                        "data": {"url": report_url, "clickAction": report_url},
-                    },
-                    blocking=True,
+        try:
+            persistent_notification.async_create(
+                self.hass,
+                message,
+                title=f"Follow Up: {name}",
+                notification_id=f"follow_up_{run['entity_id']}_{run['checkpoint_id']}",
+            )
+            if action := plan.get("notify_action"):
+                domain, service = action.split(".", 1)
+                await asyncio.wait_for(
+                    self.hass.services.async_call(
+                        domain,
+                        service,
+                        {
+                            "title": f"Follow Up: {name}",
+                            "message": message,
+                            "data": {"url": report_url, "clickAction": report_url},
+                        },
+                        blocking=True,
+                    ),
+                    timeout=ACTION_TIMEOUT,
                 )
-            except HomeAssistantError:
-                LOGGER.warning("Follow Up mobile notification was not delivered")
+        except Exception as err:  # Any notifier error or delay must not stop the checks.
+            LOGGER.warning("Follow Up notification was not delivered (%s)", type(err).__name__)
 
     async def catch_up(self):
         """Recover ordinary daily time triggers missed during a short HA outage.
@@ -717,8 +970,12 @@ class FollowUpManager:
         Other trigger types need a persisted run or a user-defined condition;
         historical events which HA never received cannot be reconstructed.
         """
+        async with self.update_lock:
+            await self._catch_up()
+
+    async def _catch_up(self):
         now = dt_util.now()
-        for entity_id, plan in self.data["plans"].items():
+        for entity_id, plan in list(self.data["plans"].items()):
             if (
                 not plan.get("enabled")
                 or not plan.get("watch_triggers")
@@ -736,6 +993,9 @@ class FollowUpManager:
                 ):
                     continue
                 if item.get("weekday"):
+                    continue
+                if item.get("enabled", True) is not True:
+                    # Disabled, or decided by a template: the automation may not run.
                     continue
                 for at in as_list(item.get("at")):
                     if not isinstance(at, str) or not re.fullmatch(r"\d\d:\d\d(?::\d\d)?", at):

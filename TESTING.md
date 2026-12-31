@@ -1,5 +1,66 @@
 # Local verification
 
+## Version 0.1.4
+
+The remaining medium and low findings of the screening. Local Docker verification now
+includes 52 runtime tests and 13 analyzer tests (the full 65-case suite passed),
+plus 21 DOM tests. Lint, format and the frontend syntax check passed. The panel was
+not opened in a browser for this version.
+
+The new tests prove, in the test installation:
+
+- What a trigger carried (a webhook id and payload) and the state snapshot are removed
+  from a run when it is confirmed, failed or stopped; they are not in what is sent to
+  the browser, where a trigger is reduced to what names it. Removing the integration
+  removes the stored file, and a new installation starts empty.
+- A plan which cannot be attached is tried again and resumes by itself, and a follow-up
+  already waiting is kept meanwhile; only after the
+  last try is the owner notified once. A changed automation notifies at once, in the
+  language of the installation, and the pause ends when the automation fits again.
+- A recovery script is released from Home Assistant's script registry after use.
+- Saves, a delete, reloads and a catch-up started together leave one plan with one
+  trigger listener, and a trigger registers one follow-up.
+- A notification service which raises an error that is not a Home Assistant error does
+  not stop the other follow-ups of the same check, and everything is saved. A notification
+  service which never answers is cut off.
+- A restore that hangs holds up only its own follow-up: the other automation's recovery
+  goes out meanwhile, later checks leave the busy one alone and handle the rest.
+- A check with nothing to do copies and saves nothing; an unchanged waiting run is not
+  saved again; old reports are removed without any run being active.
+- A follow-up which asks which trigger fired cannot be saved without independent trigger
+  monitoring, and an already saved one makes a notification while the plan keeps running.
+- The one-time start-up listener is not removed a second time (no error in the log).
+- Odd automation data (text or nothing where a mapping belongs, a single or broken
+  `choose`) gives drafts, not an error. Six two-way branches give 64 suggestions, which
+  can all be saved; a 65th follow-up is refused; seven branches are refused when suggesting.
+- A disabled time trigger is not caught up after a restart, an enabled one is; an
+  automation with only disabled triggers does not pause its follow-ups.
+- A recovery which itself triggers the automation keeps its run and reaches the attempt
+  limit; a change made by something else still starts a new run.
+- Nothing after a `stop` on a path is followed up.
+- The optional notification field in the settings form is a suggested value and stays
+  empty when it is emptied.
+- A restored light is accepted with the rounding of whole per cent, whole mireds and
+  254-step hue and saturation; larger differences are still a failed restore.
+- In the panel: a follow-up can be added without `crypto.randomUUID`; a failed load is
+  not repeated at every state change and is tried again after the pause; the status
+  poll asks only for the open automation's runs and rests while the page is hidden or
+  no automation is open; a late answer for another automation never replaces the plan
+  being edited or its unsaved changes; an error code from the server is shown in
+  Danish; the JSON text field follows the visual editor.
+
+Run against the previous code, the five new panel tests failed, and so did the new
+backend tests for each finding except four which cannot run against it and rest on
+reading the code (the hanging notifier, one update at a time, removal, the automatic
+new try). Two reloads started together did not collide in the test installation with
+the previous code either, because nothing in its reload yields to other work; the
+collision needs a trigger or condition type that does. The restore
+tolerance is shown by arithmetic only (2700 K is 370 mired, which is 2702 K; 100 of 255
+is 39 per cent, which is 99): no lamp was measured.
+
+Not tested: real devices and notification services, a real slow start-up, real plain
+http in a browser, removal through the Devices & services page itself.
+
 ## Version 0.1.3
 
 Four safety fixes in the runtime and the generator. Local Docker verification now
@@ -126,7 +187,13 @@ denial of the public management API to non-administrators; success registered
 as soon as the result has been reported for the device response time; no repeat
 after a later manual change; deadlines for waiting and for retrying, including
 start-up after a long outage; a just-started automation not being unregistered
-by its own trigger; and unlock, open and disarm suggestions staying disabled.
+by its own trigger; unlock, open and disarm suggestions staying disabled; trigger
+content being dropped and kept from the browser; clean-up at removal; automatic new
+tries and a notification when monitoring is paused; released recovery scripts; one
+update at a time; a failing or hanging notifier; one slow follow-up not delaying the
+others; no work while idle; disabled time triggers; own recoveries not restarting a
+run; stopping at `stop`; odd automation data; one limit for suggesting and saving;
+and the rounding of restored light values.
 
 ## Browser checks
 

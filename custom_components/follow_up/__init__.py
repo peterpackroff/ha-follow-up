@@ -9,6 +9,7 @@ import probatio
 from homeassistant.components import frontend, websocket_api
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.core import callback
+from homeassistant.helpers.storage import Store
 
 from .const import DOMAIN, MODULE_URL, PANEL
 from .runtime import FollowUpManager
@@ -25,7 +26,15 @@ async def async_setup_entry(hass, entry):
                 )
             ]
         )
-        for command in (ws_get, ws_propose, ws_save, ws_delete, ws_cancel, ws_inspect):
+        for command in (
+            ws_get,
+            ws_status,
+            ws_propose,
+            ws_save,
+            ws_delete,
+            ws_cancel,
+            ws_inspect,
+        ):
             websocket_api.async_register_command(hass, command)
         hass.data[f"{DOMAIN}_registered"] = True
     manager = FollowUpManager(hass, entry)
@@ -59,6 +68,14 @@ async def async_unload_entry(hass, entry):
     return True
 
 
+async def async_remove_entry(hass, entry):
+    """Removing the integration removes its plans, runs and reports.
+
+    Nothing is left to wake up old follow-ups if it is installed again.
+    """
+    await Store(hass, 1, DOMAIN).async_remove()
+
+
 def _manager(hass):
     if not (manager := hass.data.get(DOMAIN)):
         raise ValueError("integration_not_loaded")
@@ -70,6 +87,16 @@ def _manager(hass):
 @callback
 def ws_get(hass, connection, msg):
     connection.send_result(msg["id"], _manager(hass).snapshot())
+
+
+@websocket_api.websocket_command(
+    {probatio.Required("type"): "follow_up/status", probatio.Required("entity_id"): str}
+)
+@websocket_api.require_admin
+@callback
+def ws_status(hass, connection, msg):
+    """Run states of one automation: all the open panel needs while it waits."""
+    connection.send_result(msg["id"], {"runs": _manager(hass).status(msg["entity_id"])})
 
 
 @websocket_api.websocket_command(

@@ -67,3 +67,83 @@ test("a follow-up the owner must enable says so, and an expired run has a reason
     f.close();
   }
 });
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+const button = (f, label) => [...f.panel.shadowRoot.querySelectorAll("button")].find((item) => item.textContent === label);
+test("adding a follow-up works on plain http, where crypto.randomUUID does not exist", async () => {
+  const f = await fixture();
+  const original = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+  Object.defineProperty(globalThis, "crypto", { value: {}, configurable: true });
+  try {
+    button(f, "Add follow-up").click(); await settle();
+    button(f, "Add follow-up").click(); await settle();
+  } finally { if (original) Object.defineProperty(globalThis, "crypto", original); else delete globalThis.crypto; }
+  const ids = f.panel.plan.checkpoints.map((item) => item.id);
+  assert.equal(ids.length, 3);
+  assert.equal(new Set(ids).size, 3);
+  for (const id of ids) assert.match(id, /^[a-zA-Z0-9_-]{1,64}$/);
+  f.close();
+});
+test("a failed load is remembered instead of being repeated at every state change", async () => {
+  const f = await fixture();
+  let calls = 0;
+  const hass = { ...f.panel.hass, callWS: async () => { calls++; throw new Error("offline"); } };
+  f.panel.data = undefined;
+  f.panel.hass = hass; await settle(); await settle();
+  assert.equal(calls, 1);
+  for (let i = 0; i < 20; i++) f.panel.hass = hass;
+  await settle();
+  assert.equal(calls, 1);
+  f.panel.retryAt = Date.now() - 1;
+  f.panel.hass = hass; await settle(); await settle();
+  assert.equal(calls, 2, "it tries again after the pause");
+  f.close();
+});
+test("status polling asks only for the open automation's runs and rests while the page is hidden", async () => {
+  const f = await fixture(); const sent = [];
+  f.panel.hass = { ...f.panel.hass, callWS: async (message) => { sent.push(message); return { runs: { "automation.hall/step-1": { entity_id: "automation.hall", checkpoint_id: "step-1", status: "verifying", attempts: 1 } } }; } };
+  const hidden = (value) => Object.defineProperty(document, "hidden", { value, configurable: true });
+  f.panel.data.runs = { "automation.other/step-1": { entity_id: "automation.other", checkpoint_id: "step-1", status: "waiting", attempts: 0 }, "automation.hall/old": { entity_id: "automation.hall", checkpoint_id: "old", status: "waiting", attempts: 0 } };
+  hidden(true); await f.panel.refreshStatus();
+  assert.equal(sent.length, 0);
+  hidden(false); await f.panel.refreshStatus();
+  assert.deepEqual(sent, [{ type: "follow_up/status", entity_id: "automation.hall" }]);
+  assert.deepEqual(Object.keys(f.panel.data.runs).sort(), ["automation.hall/step-1", "automation.other/step-1"]);
+  assert.match(f.panel.shadowRoot.querySelector("#run-status").textContent, /Verifying/);
+  f.panel.entityId = null; await f.panel.refreshStatus();
+  assert.equal(sent.length, 1, "nothing is fetched on the overview");
+  f.close();
+});
+test("a late answer for another automation never replaces the plan being edited", async () => {
+  const f = await fixture(); const answer = {};
+  f.panel.hass = { ...f.panel.hass, callWS: (message) => message.type === "follow_up/get"
+    ? Promise.resolve({ automations: [], plans: {}, runs: {}, incidents: [] })
+    : new Promise((resolve) => { answer[message.entity_id] = () => resolve({ ...structuredClone(f.plan), marker: message.entity_id }); }) };
+  history.pushState(null, "", "/follow-up?automation=automation.a"); const first = f.panel.load(); await settle();
+  history.pushState(null, "", "/follow-up?automation=automation.b"); const second = f.panel.load(); await settle();
+  answer["automation.b"](); await second;
+  f.panel.dirty = true;
+  answer["automation.a"](); await first;
+  assert.equal(f.panel.entityId, "automation.b");
+  assert.equal(f.panel.plan.marker, "automation.b");
+  assert.equal(f.panel.dirty, true, "unsaved changes survive the late answer");
+  f.panel.dirty = false; f.close();
+});
+test("errors are explained in the owner's language and the text field follows the visual editor", async () => {
+  const f = await fixture("da");
+  f.panel.hass = { ...f.panel.hass, callWS: async () => { throw { code: "invalid_configuration", message: "invalid_delay" }; } };
+  button(f, "Gem").click(); await settle(); await settle();
+  assert.match(f.panel.shadowRoot.querySelector("#message").textContent, /mellem 0 sekunder og 7 dage/);
+  f.panel.hass = { ...f.panel.hass, callWS: async () => { throw { code: "invalid_configuration", message: "something_new" }; } };
+  button(f, "Gem").click(); await settle(); await settle();
+  assert.match(f.panel.shadowRoot.querySelector("#message").textContent, /Opsætningen er ikke gyldig/);
+  customElements.define("ha-automation-condition", class extends HTMLElement {});
+  const details = [...f.panel.shadowRoot.querySelectorAll("details")].find((item) => item.querySelector("summary")?.textContent === "Tilpas denne opfølgning");
+  details.open = true; details.dispatchEvent(new f.dom.window.Event("toggle"));
+  const editor = details.querySelectorAll("ha-automation-condition")[1];
+  const text = editor.closest("section").querySelector("textarea");
+  assert.match(text.value, /"state": "off"/);
+  editor.dispatchEvent(new f.dom.window.CustomEvent("value-changed", { detail: { value: [{ condition: "state", entity_id: "light.hall", state: "on" }] } }));
+  assert.equal(f.panel.plan.checkpoints[0].checks[0].state, "on");
+  assert.match(text.value, /"state": "on"/, "editing the text now cannot bring the old value back");
+  f.panel.dirty = false; f.close();
+});
