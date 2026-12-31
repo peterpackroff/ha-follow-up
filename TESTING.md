@@ -1,6 +1,6 @@
 # Local verification
 
-## Version 0.1.4
+## Version 2.0
 
 The remaining medium and low findings of the screening. Local Docker verification now
 includes 52 runtime tests and 13 analyzer tests (the full 65-case suite passed),

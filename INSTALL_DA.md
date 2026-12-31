@@ -1,6 +1,6 @@
 # Installér Follow Up på Raspberry Pi og test fra telefonen
 
-## Version 0.1.4: vælg kun, hvad der skal ske ved fejl
+## Version 2.0: vælg kun, hvad der skal ske ved fejl
 
 Åbn automationens **Follow up**. Vælg **Gennemfør handlingen** eller
 **Bring back state — rul tilbage**, vælg interval og antal forsøg, og afkryds
