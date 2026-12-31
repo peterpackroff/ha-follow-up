@@ -597,6 +597,8 @@ class FollowUpManager:
         before=None,
         missing=None,
     ):
+        # Taken before any waiting: a slow disk must not make one trigger look like two.
+        arrived = time.monotonic()
         if before is None:
             # Catch-up runs cannot reconstruct states from before an outage.
             before = self.capture_before(entity_id) if started is None else {}
@@ -617,7 +619,7 @@ class FollowUpManager:
             if (
                 previous
                 and previous[1] != observed
-                and time.monotonic() - previous[0] < SAME_TRIGGER_SECONDS
+                and arrived - previous[0] < SAME_TRIGGER_SECONDS
             ):
                 if observed:
                     for run in self.data["runs"].values():
@@ -635,7 +637,7 @@ class FollowUpManager:
                 self.changed()
                 return
             await self.cancel(entity_id, "retriggered")
-            self.last_arm[entity_id] = (time.monotonic(), observed)
+            self.last_arm[entity_id] = (arrived, observed)
             now = started if started is not None else time.time()
             generation = uuid4().hex
             for checkpoint in plan["checkpoints"]:

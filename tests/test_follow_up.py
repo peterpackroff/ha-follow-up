@@ -660,6 +660,30 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.tick_after(2)
         self.assertEqual(run["status"], "succeeded", run)
 
+    async def test_slow_storage_does_not_split_one_trigger_into_two_runs(self):
+        plan = self.manager.proposal(self.conditional_id)
+        plan["enabled"] = True
+        plan["notify"] = False
+        plan["watch_triggers"] = True
+        await self.manager.save_plan(self.conditional_id, plan)
+        await self.manager.start()
+        save = self.manager.store.async_save
+
+        async def slow_save(data):
+            # Longer than the window in which both reports of one trigger belong together.
+            await asyncio.sleep(0.8)
+            await save(data)
+
+        with patch.object(self.manager.store, "async_save", side_effect=slow_save):
+            self.hass.bus.async_fire("follow_up_test_conditional")
+            await self.hass.async_block_till_done()
+        run = self.manager.data["runs"][f"{self.conditional_id}/step-1"]
+        self.assertTrue(run["missing"], run)
+        self.assertIn("trigger", run["variables"])
+        await self.manager.tick()
+        await self.tick_after(2)
+        self.assertEqual(run["status"], "succeeded", run)
+
     async def test_real_start_after_independent_trigger_keeps_pre_action_result(self):
         self.hass.states.async_set("switch.test_light", "off")
         await self.manager.arm(self.entity_id, {"trigger": {"id": "0"}}, observed=True)
